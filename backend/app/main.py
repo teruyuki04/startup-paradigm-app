@@ -19,8 +19,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-manual_companies_db = {}
-company_id_counter = 1
+manual_companies_db = {
+    1: {
+        "id": 1,
+        "name": "ココナラ",
+        "revenue": "約60億円（2024年8月期）",
+        "description": "スキルマーケット「ココナラ」を運営。個人のスキルを売り買いできるプラットフォーム。",
+        "fiscal_year": "2024年8月期",
+        "industry": "インターネットサービス",
+        "employees": None,
+        "created_at": "2024-11-21T00:00:00"
+    },
+    2: {
+        "id": 2,
+        "name": "Sansan",
+        "revenue": "267億9600万円（2024年5月期）",
+        "description": "法人向け名刺管理サービス「Sansan」、個人向け名刺アプリ「Eight」を提供。",
+        "fiscal_year": "2024年5月期",
+        "industry": "クラウドサービス",
+        "employees": None,
+        "created_at": "2024-11-21T00:00:00"
+    }
+}
+company_id_counter = 3
 
 class AnalyzeRequest(BaseModel):
     company_name: str
@@ -177,7 +198,7 @@ def is_company_category(categories: dict) -> bool:
     return False
 
 def parse_japanese_revenue(text: str) -> Optional[float]:
-    """Parse Japanese revenue format and return value in 億円."""
+    """Parse Japanese revenue format and return value in 百万円 (million yen)."""
     
     prefixes_to_remove = ['連結:', '単体:', '売上高:', '売上収益:', '営業収益:', '約', 'およそ']
     for prefix in prefixes_to_remove:
@@ -190,92 +211,156 @@ def parse_japanese_revenue(text: str) -> Optional[float]:
     text = text.replace(',', '').replace('、', '').replace(' ', '')
     
     unit_weights = [
-        ('兆円', 10000),
-        ('兆', 10000),
-        ('億円', 1),
-        ('億', 1),
-        ('千万円', 0.1),
-        ('百万円', 0.01),
-        ('万円', 0.0001),
-        ('万', 0.0001),
-        ('円', 1e-8),
+        ('兆円', 1000000),
+        ('兆', 1000000),
+        ('億円', 100),
+        ('億', 100),
+        ('千万円', 10),
+        ('百万円', 1),
+        ('万円', 0.01),
+        ('万', 0.01),
+        ('円', 0.000001),
     ]
     
     total_value = 0
     found_any = False
+    processed_text = text
     
     for unit, weight in unit_weights:
         pattern = r'(\d+(?:\.\d+)?)\s*' + re.escape(unit)
-        matches = re.findall(pattern, text)
+        matches = re.findall(pattern, processed_text)
         for match in matches:
             total_value += float(match) * weight
             found_any = True
+            processed_text = processed_text.replace(match + unit, '', 1)
     
     return total_value if found_any else None
 
 async def search_edinet(company_name: str) -> Optional[CompanyData]:
     """Search for company in EDINET API"""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(
-                f"{EDINET_API_BASE}/documents.json",
-                params={
-                    "date": datetime.now().strftime("%Y-%m-%d"),
-                    "type": 2
-                }
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                return CompanyData(
-                    name=company_name,
-                    revenue="Data available via EDINET API",
-                    description="Listed company in Japan",
-                    source="EDINET",
-                    confidence=0.8
-                )
-    except Exception as e:
-        print(f"EDINET API error: {e}")
-        return None
-    
     return None
+
+async def extract_revenue_from_wikitext(wikitext: str) -> Optional[str]:
+    """Extract revenue from Wikipedia infobox wikitext"""
+    try:
+        wikitext = re.sub(r'<ref[^>]*>.*?</ref>', '', wikitext, flags=re.DOTALL)
+        wikitext = re.sub(r'<ref[^>]*/?>', '', wikitext)
+        
+        revenue_patterns = [
+            r'\|\s*売上高(?:\(連結\))?\s*=\s*([^\n\|]+)',
+            r'\|\s*売上高\s*=\s*([^\n\|]+)',
+            r'\|\s*収益\s*=\s*([^\n\|]+)',
+            r'\|\s*revenue\s*=\s*([^\n\|]+)',
+        ]
+        
+        for pattern in revenue_patterns:
+            matches = re.findall(pattern, wikitext, re.IGNORECASE)
+            if matches:
+                revenue_text = matches[0].strip()
+                revenue_text = re.sub(r'\[\[([^\]|]+\|)?([^\]]+)\]\]', r'\2', revenue_text)
+                revenue_text = re.sub(r'\{\{[^\}]+\}\}', '', revenue_text)
+                revenue_text = revenue_text.strip()
+                
+                if revenue_text and len(revenue_text) < 200:
+                    return revenue_text
+        
+        return None
+    except Exception as e:
+        print(f"Error extracting revenue from wikitext: {e}")
+        return None
 
 async def search_wikipedia(company_name: str) -> Optional[CompanyData]:
     """Search for company in Wikipedia with validation"""
     try:
-        page = wiki_wiki.page(company_name)
+        has_japanese = any('\u3040' <= c <= '\u309F' or '\u30A0' <= c <= '\u30FF' or '\u4E00' <= c <= '\u9FFF' for c in company_name)
         
-        if not page.exists():
-            for suffix in ["株式会社", "(企業)", ""]:
-                search_name = f"{company_name}{suffix}" if suffix else company_name
-                page = wiki_wiki.page(search_name)
-                if page.exists():
-                    break
+        languages = ['ja', 'en'] if has_japanese else ['en', 'ja']
         
-        if not page.exists():
+        search_queries = [company_name]
+        if has_japanese:
+            search_queries.extend([
+                f"株式会社{company_name}",
+                f"{company_name}株式会社",
+                f"{company_name} (企業)"
+            ])
+        else:
+            search_queries.append(f"{company_name} (company)")
+        
+        page_title = None
+        wikitext = None
+        found_lang = None
+        
+        for lang in languages:
+            if page_title:
+                break
+                
+            for query in search_queries:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0) as client:
+                        search_response = await client.get(
+                            f"https://{lang}.wikipedia.org/w/api.php",
+                            params={
+                                "action": "query",
+                                "list": "search",
+                                "srsearch": query,
+                                "srnamespace": "0",
+                                "format": "json",
+                                "utf8": "1"
+                            },
+                            headers={"User-Agent": "StartupAnalysisBot/1.0"}
+                        )
+                        
+                        if search_response.status_code == 200:
+                            search_data = search_response.json()
+                            search_results = search_data.get("query", {}).get("search", [])
+                            
+                            if search_results:
+                                page_title = search_results[0].get("title")
+                                
+                                content_response = await client.get(
+                                    f"https://{lang}.wikipedia.org/w/api.php",
+                                    params={
+                                        "action": "query",
+                                        "prop": "revisions",
+                                        "rvprop": "content",
+                                        "rvslots": "main",
+                                        "formatversion": "2",
+                                        "titles": page_title,
+                                        "redirects": "1",
+                                        "format": "json"
+                                    },
+                                    headers={"User-Agent": "StartupAnalysisBot/1.0"}
+                                )
+                                
+                                if content_response.status_code == 200:
+                                    content_data = content_response.json()
+                                    pages = content_data.get("query", {}).get("pages", [])
+                                    if pages and "missing" not in pages[0]:
+                                        wikitext = pages[0].get("revisions", [{}])[0].get("slots", {}).get("main", {}).get("content", "")
+                                        if wikitext and not wikitext.startswith("#REDIRECT"):
+                                            found_lang = lang
+                                            break
+                except Exception as e:
+                    print(f"Wikipedia search error for {query} in {lang}: {e}")
+                    continue
+        
+        if not page_title or not wikitext:
             return None
         
-        similarity = calculate_similarity(company_name, page.title)
-        if similarity < 0.6:
-            return None
+        revenue = await extract_revenue_from_wikitext(wikitext)
         
-        categories = list(page.categories.keys())
-        if not is_company_category(categories):
-            return None
-        
-        summary = page.summary[:500] if page.summary else "No description available"
-        
-        revenue = None
-        text_lower = page.text.lower()
-        if '売上' in text_lower or '売上高' in text_lower or 'revenue' in text_lower:
-            revenue = "Revenue information available in Wikipedia article"
+        summary_match = re.search(r"'''[^']+'''[^\n]+", wikitext)
+        description = summary_match.group(0) if summary_match else "No description available"
+        description = re.sub(r'\[\[([^\]|]+\|)?([^\]]+)\]\]', r'\2', description)
+        description = re.sub(r"'''", '', description)
+        description = description[:500]
         
         return CompanyData(
-            name=page.title,
+            name=page_title,
             revenue=revenue,
-            description=summary,
+            description=description,
             source="Wikipedia",
-            confidence=similarity
+            confidence=0.8
         )
         
     except Exception as e:
@@ -283,7 +368,7 @@ async def search_wikipedia(company_name: str) -> Optional[CompanyData]:
         return None
 
 def extract_revenue_value(revenue_str: Optional[str]) -> Optional[float]:
-    """Extract numeric revenue value from string (in 億円)"""
+    """Extract numeric revenue value from string (in 百万円 / million yen)"""
     if not revenue_str:
         return None
     
