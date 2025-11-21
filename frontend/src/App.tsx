@@ -10,9 +10,10 @@ interface AnalysisResult {
   definition: string
   reasoning: string
   criteria_met: Record<string, string>
-  layer_criteria: Record<string, any>
+  layer_criteria: Record<string, string | number | Record<string, number>>
   founded_year: number | null
   revenue: string | null
+  data_sources: string[]
   out_of_scope: boolean
   out_of_scope_reason: string | null
 }
@@ -156,6 +157,22 @@ function App() {
               <p className="text-slate-700 whitespace-pre-line">{result.reasoning}</p>
             </div>
 
+            {result.data_sources && result.data_sources.length > 0 && (
+              <div className="mb-6">
+                <h3 className="text-lg font-semibold text-slate-800 mb-3">データソース</h3>
+                <div className="flex flex-wrap gap-2">
+                  {result.data_sources.map((source, index) => (
+                    <span
+                      key={index}
+                      className="px-3 py-1 bg-blue-100 text-blue-800 rounded-full text-sm font-medium"
+                    >
+                      {source}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {Object.keys(result.criteria_met).length > 0 && (
               <div className="mb-6">
                 <h3 className="text-lg font-semibold text-slate-800 mb-3">満たされた基準</h3>
@@ -182,7 +199,7 @@ function App() {
         <div className="text-center text-slate-600 text-sm">
           <p>パラダイムシフト6階層モデル (1990年以降創業のスタートアップ対象)</p>
           <p className="mt-2 text-xs text-slate-500">
-            この分析は自動ウェブ検索により収集した情報に基づいています
+            この分析はEDINET API、Wikipedia API、手動入力データベースから収集した情報に基づいています
           </p>
         </div>
       </div>
